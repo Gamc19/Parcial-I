@@ -1,0 +1,274 @@
+
+"""
+Proyecto: Tres en Raya (Tic Tac Toe) con Base de Conocimiento (Sistemas Expertos)
+Autor: Gustavo Moreno
+
+Descripción:
+- Juego de Tic Tac Toe contra la máquina.
+- La máquina consulta una base de conocimiento (archivo JSON) para decidir jugadas.
+- Si no existe una jugada para el estado actual, genera una (heurística) y la almacena.
+- La base de conocimiento persiste entre partidas y ejecuciones mientras el archivo se conserve.
+
+Ejecución en Kaggle (pasos rápidos):
+1) Sube este archivo (tictactoe_expert.py) y el archivo knowledge_base.json a tu Notebook de Kaggle 
+   (o copia el código en una celda y ejecútalo con "%%bash python" no es necesario; puedes usar directamente "python" en una celda).
+2) En una celda, ejecuta:  !python tictactoe_expert.py
+3) Juega desde la consola interactiva.
+
+Archivo de conocimiento por defecto:
+- Si detecta el entorno de Kaggle, guardará el JSON en /kaggle/working/tictactoe_knowledge.json
+- Si no, lo guardará en el directorio actual como tictactoe_knowledge.json
+"""
+
+import json
+import os
+import random
+from datetime import datetime
+from typing import Dict, Optional, Tuple, List
+
+# -----------------------------------------------------------------------------
+# Utilidades de ruta para el archivo de conocimiento
+# -----------------------------------------------------------------------------
+def _detect_kb_path() -> str:
+    kaggle_working = "/kaggle/working"
+    candidate = "tictactoe_knowledge.json"
+    if os.path.isdir(kaggle_working):
+        return os.path.join(kaggle_working, candidate)
+    return os.path.join(os.getcwd(), candidate)
+
+KB_PATH = _detect_kb_path()
+
+# -----------------------------------------------------------------------------
+# Modelo del juego
+# -----------------------------------------------------------------------------
+# Representamos el tablero como una cadena de 9 caracteres: 'X', 'O' o ' ' (espacio)
+# Índices: 0 1 2
+#          3 4 5
+#          6 7 8
+WIN_LINES = [
+    (0,1,2), (3,4,5), (6,7,8),   # filas
+    (0,3,6), (1,4,7), (2,5,8),   # columnas
+    (0,4,8), (2,4,6)             # diagonales
+]
+
+def display_board(board: str) -> None:
+    """Imprime el tablero en forma amigable."""
+    cells = [c if c != ' ' else str(i+1) for i,c in enumerate(board)]
+    print("\n┌───┬───┬───┐")
+    print(f"│ {cells[0]} │ {cells[1]} │ {cells[2]} │")
+    print("├───┼───┼───┤")
+    print(f"│ {cells[3]} │ {cells[4]} │ {cells[5]} │")
+    print("├───┼───┼───┤")
+    print(f"│ {cells[6]} │ {cells[7]} │ {cells[8]} │")
+    print("└───┴───┴───┘")
+
+def check_winner(board: str) -> Optional[str]:
+    """Devuelve 'X' o 'O' si hay ganador, 'D' si empate, o None si la partida sigue."""
+    for a,b,c in WIN_LINES:
+        if board[a] != ' ' and board[a] == board[b] == board[c]:
+            return board[a]
+    if ' ' not in board:
+        return 'D'  # Draw
+    return None
+
+def available_moves(board: str) -> List[int]:
+    return [i for i,ch in enumerate(board) if ch == ' ']
+
+def make_move(board: str, idx: int, symbol: str) -> str:
+    if board[idx] != ' ':
+        raise ValueError("Movimiento inválido: la casilla no está libre.")
+    return board[:idx] + symbol + board[idx+1:]
+
+# -----------------------------------------------------------------------------
+# Base de conocimiento
+# -----------------------------------------------------------------------------
+def load_kb(path: str) -> Dict:
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    # Si no existe o está corrupto, crear uno mínimo
+    kb = {
+        "metadata": {
+            "version": 1,
+            "created": datetime.utcnow().isoformat() + "Z"
+        },
+        "moves": {}
+    }
+    return kb
+
+def save_kb(kb: Dict, path: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(kb, f, ensure_ascii=False, indent=2)
+
+def kb_get_move(kb: Dict, board: str) -> Optional[int]:
+    entry = kb.get("moves", {}).get(board)
+    if not entry:
+        return None
+    # validar que la casilla esté libre
+    move = int(entry.get("move", -1))
+    if 0 <= move <= 8 and board[move] == ' ':
+        return move
+    else:
+        # limpiar jugada inválida (posiblemente quedó desactualizada)
+        kb["moves"].pop(board, None)
+        return None
+
+def kb_store_move(kb: Dict, board: str, move: int, note: str="") -> None:
+    moves = kb.setdefault("moves", {})
+    record = moves.get(board, {})
+    record.update({
+        "move": int(move),
+        "note": note,
+        "created": record.get("created") or (datetime.utcnow().isoformat() + "Z"),
+        "last_used": datetime.utcnow().isoformat() + "Z",
+        "times_used": int(record.get("times_used", 0)) + 1
+    })
+    moves[board] = record
+
+def kb_update_outcome(kb: Dict, states: List[str], outcome: str) -> None:
+    """Actualiza el último resultado (win/loss/draw) para los estados usados por la máquina."""
+    for s in states:
+        entry = kb.get("moves", {}).get(s)
+        if entry:
+            entry["last_outcome"] = outcome
+            entry["last_used"] = datetime.utcnow().isoformat() + "Z"
+            entry["times_used"] = int(entry.get("times_used", 0)) + 1
+
+# -----------------------------------------------------------------------------
+# Heurística para generar jugadas nuevas (si no existen en KB)
+# -----------------------------------------------------------------------------
+def try_winning_move(board: str, symbol: str) -> Optional[int]:
+    for i in available_moves(board):
+        if check_winner(make_move(board, i, symbol)) == symbol:
+            return i
+    return None
+
+def try_blocking_move(board: str, symbol: str) -> Optional[int]:
+    opponent = 'O' if symbol == 'X' else 'X'
+    for i in available_moves(board):
+        if check_winner(make_move(board, i, opponent)) == opponent:
+            return i
+    return None
+
+def heuristic_move(board: str, symbol: str) -> int:
+    # 1) ganar si se puede
+    wm = try_winning_move(board, symbol)
+    if wm is not None:
+        return wm
+    # 2) bloquear si el oponente gana
+    bm = try_blocking_move(board, symbol)
+    if bm is not None:
+        return bm
+    # 3) centro
+    if board[4] == ' ':
+        return 4
+    # 4) esquinas disponibles
+    corners = [i for i in [0,2,6,8] if board[i] == ' ']
+    if corners:
+        return random.choice(corners)
+    # 5) laterales
+    sides = [i for i in [1,3,5,7] if board[i] == ' ']
+    return random.choice(sides)
+
+# -----------------------------------------------------------------------------
+# Interacción
+# -----------------------------------------------------------------------------
+def ask_user_move(board: str) -> int:
+    valid = {str(i) for i in range(1, 10)}
+    while True:
+        raw = input("Elige una casilla (1-9): ").strip()
+        if raw not in valid:
+            print("→ Ingresa un número del 1 al 9.")
+            continue
+        idx = int(raw) - 1
+        if board[idx] != ' ':
+            print("→ Esa casilla no está libre. Intenta otra.")
+            continue
+        return idx
+
+def coin_toss() -> str:
+    # Devuelve 'user' o 'machine' al azar
+    return random.choice(['user', 'machine'])
+
+def play_one_game(kb: Dict) -> None:
+    board = ' ' * 9
+    starter = coin_toss()
+    print("\n==============================")
+    print("¡Nueva partida de Tres en Raya!")
+    print(f"Sorteo inicial → empieza: {starter.upper()}")
+    # Quien inicia usa 'X'
+    if starter == 'user':
+        user_symbol = 'X'
+        machine_symbol = 'O'
+        turn = 'user'
+    else:
+        user_symbol = 'O'
+        machine_symbol = 'X'
+        turn = 'machine'
+
+    machine_used_states = []  # guardamos los estados para actualizar outcome
+    while True:
+        display_board(board)
+        result = check_winner(board)
+        if result is not None:
+            if result == 'D':
+                print("Resultado: Empate.")
+                kb_update_outcome(kb, machine_used_states, "draw")
+            elif result == user_symbol:
+                print("Resultado: ¡Victoria del usuario!")
+                kb_update_outcome(kb, machine_used_states, "loss")
+            else:
+                print("Resultado: Victoria de la máquina.")
+                kb_update_outcome(kb, machine_used_states, "win")
+            break
+
+        if turn == 'user':
+            print(f"Tu turno ({user_symbol}).")
+            mv = ask_user_move(board)
+            board = make_move(board, mv, user_symbol)
+            turn = 'machine'
+        else:
+            print(f"Turno de la máquina ({machine_symbol}).")
+            # 1) intentar desde la KB
+            stored = kb_get_move(kb, board)
+            if stored is not None:
+                move = stored
+                note = "from_kb"
+            else:
+                move = heuristic_move(board, machine_symbol)
+                note = "heuristic_new"
+                # almacena nueva jugada
+                kb_store_move(kb, board, move, note=note)
+
+            board = make_move(board, move, machine_symbol)
+            machine_used_states.append(board)  # estado después de jugar
+            # guardar KB en cada jugada de la máquina
+            save_kb(kb, KB_PATH)
+            print(f"La máquina juega en {move+1}. KB guardada en: {KB_PATH}")
+            turn = 'user'
+
+def main() -> None:
+    print("Cargando base de conocimiento...")
+    kb = load_kb(KB_PATH)
+    print(f"Archivo de conocimiento: {KB_PATH}")
+    # si el KB está vacío, añadir una entrada inicial útil
+    if not kb.get("moves"):
+        # recomendar centro en tablero vacío para 'X' si a la máquina le toca de primeras
+        kb_store_move(kb, ' '*9, 4, note="initial_center")
+        save_kb(kb, KB_PATH)
+
+    while True:
+        play_one_game(kb)
+        save_kb(kb, KB_PATH)
+        again = input("\n¿Jugar de nuevo? (s/n): ").strip().lower()
+        if again != 's':
+            print("Gracias por jugar. ¡Hasta pronto!")
+            print(f"La base de conocimiento queda en: {KB_PATH}")
+            break
+
+if __name__ == "__main__":
+    main()
